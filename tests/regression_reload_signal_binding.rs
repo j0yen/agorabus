@@ -150,7 +150,7 @@ fn sleeper(shell: &str, pids: &mut Pids) -> u32 {
     spawn_reaped(&mut cmd, pids)
 }
 
-fn opts<'a>(bin: &'a Path, args: &'a [String], home: &'a Path) -> BounceOpts<'a> {
+const fn opts<'a>(bin: &'a Path, args: &'a [String], home: &'a Path) -> BounceOpts<'a> {
     BounceOpts {
         drain_timeout: Duration::from_millis(300),
         extra_wait: Duration::from_millis(600),
@@ -212,4 +212,77 @@ fn unrelated_process_naming_agorabus_is_never_signalled() {
         std::thread::sleep(Duration::from_millis(300));
         assert!(process_alive(pid), "unrelated pid {pid} was signalled: {out:?}");
     }
+}
+
+/// An identical daemon command can be waiting for config without owning the lock.
+/// Keep the pipe writer alive for the decoy; real owners read EOF immediately.
+struct TestDaemon(Child);
+
+impl TestDaemon {
+    fn start(sb: &Sandbox, input: Stdio) -> Self {
+        Self(Command::new(bin())
+            .env("HOME", sb.tmp.path().join("home"))
+            .env("XDG_RUNTIME_DIR", sb.tmp.path().join("xdg"))
+            .args(["daemon", "--socket"])
+            .arg(&sb.socket)
+            .args(["--uplink-config", "/dev/stdin"])
+            .stdin(input)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap())
+    }
+}
+
+impl Drop for TestDaemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn doctor_and_reload_select_the_same_socket_owner() {
+    let a = Sandbox::new();
+    let b = Sandbox::new();
+    let first = TestDaemon::start(&a, Stdio::null());
+    wait_answers(&a.socket);
+    let mut decoy = TestDaemon::start(&b, Stdio::piped());
+    let owner = TestDaemon::start(&b, Stdio::null());
+    wait_answers(&b.socket);
+    let argv = |child: &TestDaemon| std::fs::read(format!("/proc/{}/cmdline", child.0.id())).unwrap();
+    assert!(first.0.id() < decoy.0.id() && decoy.0.id() < owner.0.id());
+    assert_eq!(argv(&decoy), argv(&owner));
+    let query = |sb: &Sandbox, args: &[&str]| -> serde_json::Value {
+        let out = Command::new(bin())
+            .env("HOME", sb.tmp.path().join("home"))
+            .env("XDG_RUNTIME_DIR", sb.tmp.path().join("xdg"))
+            .arg("--socket")
+            .arg(&sb.socket)
+            .args(args)
+            .args(["--format", "json"])
+            .output()
+            .unwrap();
+        serde_json::from_slice(&out.stdout).expect("expected a JSON report")
+    };
+    let check = |sb: &Sandbox, expected: Option<u32>| {
+        let report = query(sb, &["doctor"]);
+        let plan = query(sb, &["reload", "--dry-run", "--no-require-fresh"]);
+        let pid = serde_json::json!(expected);
+        assert_eq!(plan.get("old_pid"), Some(&pid));
+        assert_eq!(report.get("daemon_pid"), Some(&pid));
+    };
+    check(&a, Some(first.0.id()));
+    check(&b, Some(owner.0.id()));
+    let old_pid = owner.0.id();
+    drop(owner);
+    check(&b, None);
+    check(&a, Some(first.0.id()));
+    let replacement = TestDaemon::start(&b, Stdio::null());
+    wait_answers(&b.socket);
+    assert_ne!(old_pid, replacement.0.id());
+    assert_eq!(argv(&decoy), argv(&replacement));
+    check(&b, Some(replacement.0.id()));
+    assert!(decoy.0.try_wait().unwrap().is_none());
+    assert!(answers(&a.socket) && answers(&b.socket));
 }

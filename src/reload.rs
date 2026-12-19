@@ -269,7 +269,7 @@ pub async fn run_reload(cfg: &ReloadConfig) -> Result<(ReloadVerdict, ExitCode)>
     }
 
     // ── 3. Snapshot peers ─────────────────────────────────────────────────────
-    let peers_before = snapshot_peers(&cfg.socket_path).await.unwrap_or_default();
+    let peers_before = snapshot_peers(&cfg.socket_path, SNAPSHOT_TIMEOUT).await;
 
     // ── Dry-run: plan only, no mutations ─────────────────────────────────────
     if cfg.dry_run {
@@ -301,13 +301,15 @@ pub async fn run_reload(cfg: &ReloadConfig) -> Result<(ReloadVerdict, ExitCode)>
 
     // ── 4. Drain + bounce ─────────────────────────────────────────────────────
     let Some(old_pid) = daemon_pid else {
-        // start_if_absent path: no existing daemon; just launch one.
-        let mut child = launch_daemon(&discover_binary()?, &cfg.socket_path, &[], None)?;
-        let new_pid = child.id();
-        let owned = confirm_owner(&mut child, &cfg.socket_path);
+        // start_if_absent path: no existing daemon; launch one once the
+        // owner lock is confirmed free.
+        let new_pid = start_absent_daemon(&cfg.socket_path, OWNER_LOCK_EXTRA_WAIT, || {
+            launch_daemon(&discover_binary()?, &cfg.socket_path, &[], None)
+        })?;
+        let owned = new_pid.is_some();
         let verdict = ReloadVerdict {
             old_pid: None,
-            new_pid: owned.then_some(new_pid),
+            new_pid,
             binary_before,
             binary_after: owned.then(|| "current".to_string()),
             peers_before: vec![],
@@ -345,7 +347,7 @@ pub async fn run_reload(cfg: &ReloadConfig) -> Result<(ReloadVerdict, ExitCode)>
         },
     )? {
         Bounce::Launched(pid) => pid,
-        Bounce::LockHeld | Bounce::NotOwner(_) => {
+        Bounce::LockHeld | Bounce::ProbeFailed | Bounce::NotOwner(_) => {
             let verdict = ReloadVerdict {
                 old_pid: Some(old_pid),
                 new_pid: None,
@@ -373,20 +375,23 @@ pub async fn run_reload(cfg: &ReloadConfig) -> Result<(ReloadVerdict, ExitCode)>
         if Instant::now() >= deadline {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let left = deadline.saturating_duration_since(Instant::now());
+        tokio::time::sleep(left.min(Duration::from_millis(50))).await;
     }
 
     // Poll peers until pre-bounce set re-registered (or timeout).
     let before_set: HashSet<String> = peers_before.iter().cloned().collect();
     let peers_after;
     loop {
-        let current = snapshot_peers(&cfg.socket_path).await.unwrap_or_default();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let current = snapshot_peers(&cfg.socket_path, remaining).await;
         let current_set: HashSet<String> = current.iter().cloned().collect();
         if before_set.is_subset(&current_set) || Instant::now() >= deadline {
             peers_after = current;
             break;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let left = deadline.saturating_duration_since(Instant::now());
+        tokio::time::sleep(left.min(Duration::from_millis(100))).await;
     }
 
     // ── 6. Verdict ────────────────────────────────────────────────────────────
@@ -645,9 +650,21 @@ fn set_executable(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Collect the current set of session IDs from the daemon's peers endpoint.
-/// Returns an empty vec on any error (fail-open).
-async fn snapshot_peers(socket: &Path) -> Result<Vec<String>> {
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Bound the entire connect/announce/peers exchange, preserving fail-open snapshots.
+async fn snapshot_peers(socket: &Path, remaining: Duration) -> Vec<String> {
+    if remaining.is_zero() {
+        return Vec::new();
+    }
+    tokio::time::timeout(remaining.min(SNAPSHOT_TIMEOUT), query_peers(socket))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default()
+}
+
+async fn query_peers(socket: &Path) -> Result<Vec<String>> {
     let Some(mut client) = Client::try_connect(socket).await? else {
         return Ok(vec![]);
     };
@@ -681,6 +698,9 @@ pub enum Bounce {
     /// The owner lock was still held by another process at the bound, even
     /// after the signalled daemon was killed; nothing was launched.
     LockHeld,
+    /// The owner lock could not be probed after the old daemon was
+    /// signalled; nothing was launched.
+    ProbeFailed,
     /// A daemon was launched with this pid but it is not the lock holder or
     /// exited (it lost a race for the path); the holder, if any, serves.
     NotOwner(u32),
@@ -718,14 +738,16 @@ pub struct BounceOpts<'a> {
 ///
 /// If the lock is still held by another process after that, nothing is
 /// launched and `Bounce::LockHeld` is returned; the holder is the live owner
-/// and the stderr line says whether the socket answers.
+/// and the stderr line says whether the socket answers. If the lock cannot
+/// be probed after the signal, nothing is launched and `Bounce::ProbeFailed`
+/// is returned.
 ///
 /// A launched daemon is returned as `Bounce::Launched` only once it holds the
 /// owner lock and the socket answers; otherwise `Bounce::NotOwner`.
 ///
 /// # Errors
 ///
-/// Fails if the signal, the lock probe or the launch fails.
+/// Fails if the target check, a signal or the launch fails.
 pub fn bounce_daemon(
     socket_path: &Path,
     old_pid: u32,
@@ -752,23 +774,42 @@ pub fn bounce_daemon(
             drain_timeout.as_millis()
         );
     }
-    if !wait_lock_free(socket_path, extra_wait)? {
-        // The old daemon has already removed its socket; leaving it wedged
-        // in its drain would leave no daemon at all.
-        if !wait_pidfd_exit(&pidfd, Duration::ZERO)
-            && verify_target(socket_path, old_pid).is_ok()
-        {
-            let line = format!(
-                "agorabus reload: owner lock {} still held after {}ms; sending SIGKILL to the signalled daemon (pid {old_pid}) so a successor can start",
+    let mut probe_err = None;
+    let stop = settle_after_signal(
+        extra_wait,
+        |wait| {
+            wait_lock_free(socket_path, wait)
+                .inspect_err(|e| probe_err = Some(format!("{e:#}")))
+        },
+        || {
+            // The old daemon has already removed its socket; leaving it wedged
+            // in its drain would leave no daemon at all.
+            if !wait_pidfd_exit(&pidfd, Duration::ZERO)
+                && verify_target(socket_path, old_pid).is_ok()
+            {
+                let line = format!(
+                    "agorabus reload: owner lock {} still held after {}ms; sending SIGKILL to the signalled daemon (pid {old_pid}) so a successor can start",
+                    daemon::owner_lock_path(socket_path).display(),
+                    (drain_timeout + extra_wait).as_millis()
+                );
+                eprintln!("{line}");
+                log_to_daemon(old_pid, &line);
+                signal_pidfd(&pidfd, rustix::process::Signal::KILL, old_pid)?;
+                wait_pidfd_exit(&pidfd, KILL_WAIT);
+            }
+            Ok(())
+        },
+    )?;
+    if let Some(stop) = stop {
+        if stop == Bounce::ProbeFailed {
+            eprintln!(
+                "agorabus reload: owner lock {} could not be probed after signalling pid {old_pid}: {}; not launching. Socket {} answers: {}",
                 daemon::owner_lock_path(socket_path).display(),
-                (drain_timeout + extra_wait).as_millis()
+                probe_err.as_deref().unwrap_or("unknown error"),
+                socket_path.display(),
+                socket_answers(socket_path)
             );
-            eprintln!("{line}");
-            log_to_daemon(old_pid, &line);
-            signal_pidfd(&pidfd, rustix::process::Signal::KILL, old_pid)?;
-            wait_pidfd_exit(&pidfd, KILL_WAIT);
-        }
-        if !wait_lock_free(socket_path, KILL_WAIT)? {
+        } else {
             eprintln!(
                 "agorabus reload: owner lock {} is held by {:?}, not the signalled daemon (pid {old_pid}); not launching. Socket {} answers: {}",
                 daemon::owner_lock_path(socket_path).display(),
@@ -776,8 +817,8 @@ pub fn bounce_daemon(
                 socket_path.display(),
                 socket_answers(socket_path)
             );
-            return Ok(Bounce::LockHeld);
         }
+        return Ok(stop);
     }
     let mut child = launch_daemon(binary, socket_path, extra_args, home)?;
     let pid = child.id();
@@ -796,6 +837,65 @@ pub fn bounce_daemon(
 
 /// Wait after SIGKILL for the process and then the lock to go away.
 const KILL_WAIT: Duration = Duration::from_secs(2);
+
+/// The owner-lock waits after SIGTERM: up to `extra_wait`, then `kill`, then
+/// up to [`KILL_WAIT`]. `None` means the lock is free and launching may go
+/// ahead; `Some` is the reason it may not. A probe error at either wait is
+/// `ProbeFailed`: the old daemon is already signalled, so it never
+/// propagates, and a failed first probe never escalates to `kill`.
+fn settle_after_signal(
+    extra_wait: Duration,
+    mut wait_free: impl FnMut(Duration) -> Result<bool>,
+    kill: impl FnOnce() -> Result<()>,
+) -> Result<Option<Bounce>> {
+    let Ok(free) = wait_free(extra_wait) else {
+        return Ok(Some(Bounce::ProbeFailed));
+    };
+    if !free {
+        kill()?;
+        let Ok(free) = wait_free(KILL_WAIT) else {
+            return Ok(Some(Bounce::ProbeFailed));
+        };
+        if !free {
+            return Ok(Some(Bounce::LockHeld));
+        }
+    }
+    Ok(None)
+}
+
+/// Start-if-absent launch: wait up to `lock_wait` for the owner lock of
+/// `socket_path` to be free, then run `launch` and return the child's pid
+/// only once it holds that lock and the socket answers. A lock still held
+/// or a probe error returns `None` without launching.
+fn start_absent_daemon(
+    socket_path: &Path,
+    lock_wait: Duration,
+    launch: impl FnOnce() -> Result<std::process::Child>,
+) -> Result<Option<u32>> {
+    match wait_lock_free(socket_path, lock_wait) {
+        Ok(true) => {}
+        Ok(false) => {
+            eprintln!(
+                "agorabus reload: owner lock {} is held by {:?}; not starting a daemon. Socket {} answers: {}",
+                daemon::owner_lock_path(socket_path).display(),
+                daemon::owner_lock_holder(socket_path),
+                socket_path.display(),
+                socket_answers(socket_path)
+            );
+            return Ok(None);
+        }
+        Err(e) => {
+            eprintln!(
+                "agorabus reload: owner lock {} could not be probed: {e:#}; not starting a daemon",
+                daemon::owner_lock_path(socket_path).display()
+            );
+            return Ok(None);
+        }
+    }
+    let mut child = launch()?;
+    let pid = child.id();
+    Ok(confirm_owner(&mut child, socket_path).then_some(pid))
+}
 
 /// Poll until nobody holds the owner lock or `wait` elapses.
 ///
@@ -1063,6 +1163,205 @@ fn discover_binary() -> Result<PathBuf> {
 )]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    // ── process_is_agorabus_for ──────────────────────────────────────────────────
+
+    #[test]
+    fn process_is_agorabus_for_rejects_self() {
+        // The test process is not an agorabus daemon.
+        let my_pid = std::process::id();
+        assert!(!process_is_agorabus_for(my_pid, &crate::default_socket_path()));
+    }
+
+    #[test]
+    fn process_is_agorabus_for_rejects_nonexistent_pid() {
+        // PID 0 is never a user process.
+        assert!(!process_is_agorabus_for(0, &crate::default_socket_path()));
+    }
+
+    // ── start-if-absent launch boundary + post-SIGTERM lock waits ──────────────
+    // Disposable temp paths only: no daemon, no user socket, no other process.
+
+    /// Short stand-in for `OWNER_LOCK_EXTRA_WAIT` so held-lock tests stay fast.
+    const TEST_LOCK_WAIT: Duration = Duration::from_millis(100);
+
+    /// Scripted lock probe: each call records its wait and returns the next reply.
+    fn scripted_probe(
+        waits: &mut Vec<Duration>,
+        replies: &mut std::vec::IntoIter<Result<bool>>,
+        wait: Duration,
+    ) -> Result<bool> {
+        waits.push(wait);
+        replies
+            .next()
+            .unwrap_or_else(|| panic!("unexpected extra lock probe (wait {wait:?})"))
+    }
+
+    fn assert_probe_failed(out: Result<Option<Bounce>>) {
+        let stop = out
+            .expect("a lock probe error after SIGTERM must not propagate as Err")
+            .expect("a lock probe error after SIGTERM must stop before launching");
+        assert_eq!(
+            stop,
+            Bounce::ProbeFailed,
+            "a lock probe error must be distinct from LockHeld"
+        );
+    }
+
+    #[test]
+    fn start_if_absent_held_lock_prevents_launch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("sock");
+        let _held = crate::daemon::acquire_owner_lock(&sock)
+            .unwrap()
+            .expect("disposable temp owner lock is free");
+        let invoked = std::cell::Cell::new(false);
+        let out = start_absent_daemon(&sock, TEST_LOCK_WAIT, || {
+            invoked.set(true);
+            bail!("inert launcher: nothing is spawned")
+        });
+        assert!(
+            !invoked.get(),
+            "launch was invoked while another holder had the owner lock"
+        );
+        assert!(
+            matches!(out, Ok(None)),
+            "a held owner lock must end start-if-absent without a launch, got {out:?}"
+        );
+    }
+
+    #[test]
+    fn start_if_absent_unbound_child_is_not_reported_launched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("sock");
+        // `nohup` cannot exec a missing binary and exits at once.
+        let inert = tmp.path().join("no-such-agorabus");
+        let out = start_absent_daemon(&sock, TEST_LOCK_WAIT, || {
+            launch_daemon(&inert, &sock, &[], None)
+        })
+        .unwrap();
+        assert_eq!(out, None, "a child that never bound must not be reported as the owner");
+        assert!(!sock.exists());
+    }
+
+    #[test]
+    fn post_signal_first_wait_probe_error_is_probe_failed() {
+        let mut waits = Vec::new();
+        let mut replies = vec![Err(anyhow::anyhow!("lock probe failed"))].into_iter();
+        let kills = std::cell::Cell::new(0_u32);
+        let out = settle_after_signal(
+            TEST_LOCK_WAIT,
+            |w| scripted_probe(&mut waits, &mut replies, w),
+            || {
+                kills.set(kills.get() + 1);
+                Ok(())
+            },
+        );
+        assert_probe_failed(out);
+        assert_eq!(kills.get(), 0, "a failed first probe must not escalate to kill");
+        assert_eq!(waits, vec![TEST_LOCK_WAIT]);
+    }
+
+    #[test]
+    fn post_signal_second_wait_probe_error_is_probe_failed() {
+        let mut waits = Vec::new();
+        let mut replies =
+            vec![Ok(false), Err(anyhow::anyhow!("lock probe failed"))].into_iter();
+        let kills = std::cell::Cell::new(0_u32);
+        let out = settle_after_signal(
+            TEST_LOCK_WAIT,
+            |w| scripted_probe(&mut waits, &mut replies, w),
+            || {
+                kills.set(kills.get() + 1);
+                Ok(())
+            },
+        );
+        assert_probe_failed(out);
+        assert_eq!(kills.get(), 1, "the kill step still runs once before the second wait");
+        assert_eq!(waits, vec![TEST_LOCK_WAIT, KILL_WAIT]);
+    }
+
+    #[test]
+    fn post_signal_waits_keep_free_and_held_outcomes() {
+        // Lock frees during the first wait: launch may proceed, no kill.
+        let mut waits = Vec::new();
+        let mut replies = vec![Ok(true)].into_iter();
+        let kills = std::cell::Cell::new(0_u32);
+        let out = settle_after_signal(
+            TEST_LOCK_WAIT,
+            |w| scripted_probe(&mut waits, &mut replies, w),
+            || {
+                kills.set(kills.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(out, None);
+        assert_eq!(kills.get(), 0);
+        assert_eq!(waits, vec![TEST_LOCK_WAIT]);
+
+        // Still held after the kill: LockHeld, kill exactly once.
+        let mut waits = Vec::new();
+        let mut replies = vec![Ok(false), Ok(false)].into_iter();
+        let out = settle_after_signal(
+            TEST_LOCK_WAIT,
+            |w| scripted_probe(&mut waits, &mut replies, w),
+            || {
+                kills.set(kills.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(out, Some(Bounce::LockHeld));
+        assert_eq!(kills.get(), 1);
+        assert_eq!(waits, vec![TEST_LOCK_WAIT, KILL_WAIT]);
+    }
+
+
+    #[tokio::test]
+    async fn snapshot_against_silent_peer_returns_within_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("silent.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let cfg = ReloadConfig {
+            socket_path: socket,
+            require_fresh: false,
+            start_if_absent: true,
+            dry_run: true,
+            drain_timeout_ms: 500,
+            reconnect_timeout_ms: 100,
+            format: ReloadFormat::Json,
+            installed_path: None,
+            build: false,
+            cloudbuild_path: None,
+        };
+        let (result, accepted) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(run_reload(&cfg), listener.accept())
+        })
+        .await
+        .expect("silent daemon stalled peer discovery");
+        accepted.unwrap();
+        let (plan, _) = result.unwrap();
+        assert!(plan.peers_before.is_empty());
+        assert!(plan.new_pid.is_none());
+    }
+
+    #[tokio::test]
+    async fn snapshot_respects_short_and_exhausted_reconnect_budgets() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("silent.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        assert!(snapshot_peers(&socket, Duration::ZERO).await.is_empty());
+        assert!(tokio::time::timeout(Duration::from_millis(30), listener.accept()).await.is_err());
+        let (peers, accepted) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(snapshot_peers(&socket, Duration::from_millis(100)), listener.accept())
+        })
+        .await
+        .expect("short reconnect budget was exceeded");
+        accepted.unwrap();
+        assert!(peers.is_empty());
+    }
 
     #[test]
     fn reload_format_parse_text() {
@@ -1289,18 +1588,12 @@ mod tests {
         // Here we assert that the function returns an error OR a Failed verdict
         // without panicking (the daemon is not running in the test env, so the
         // pre-flight check is the gate).
-        match run_reload(&cfg).await {
-            Ok((verdict, _)) => {
-                // The pre-flight daemon-absent check fired first — acceptable.
-                assert!(
-                    verdict.old_pid.is_none() || verdict.status == ReloadStatus::Failed,
-                    "unexpected non-failed verdict: {:?}",
-                    verdict.status
-                );
-            }
-            Err(_) => {
-                // Error is acceptable here (cloudbuild missing, apply mode).
-            }
+        if let Ok((verdict, _)) = run_reload(&cfg).await {
+            assert!(
+                verdict.old_pid.is_none() || verdict.status == ReloadStatus::Failed,
+                "unexpected non-failed verdict: {:?}",
+                verdict.status
+            );
         }
     }
 
@@ -1323,7 +1616,6 @@ mod tests {
         let stub_cb = tmp.path().join("cloudbuild.sh");
         std::fs::write(&stub_cb, &stub_content).unwrap(); // allowlist: test fixture literal, not external input
         // Make stub executable.
-        use std::os::unix::fs::PermissionsExt;
         let mut perms = std::fs::metadata(&stub_cb).unwrap().permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&stub_cb, perms).unwrap();
@@ -1350,7 +1642,7 @@ mod tests {
             }
         }
 
-        assert!(result.is_ok(), "cloudbuild+install should succeed with stub: {:?}", result);
+        assert!(result.is_ok(), "cloudbuild+install should succeed with stub: {result:?}");
         assert!(install_dest.exists(), "installed binary should exist at dest");
         // AC5: no local cargo build in the flow (trivially true for stub path).
     }
@@ -1371,7 +1663,6 @@ mod tests {
         let stub_cb = tmp.path().join("cloudbuild.sh");
         std::fs::write(&stub_cb, "#!/bin/sh\nexit 0\n").unwrap(); // allowlist: test fixture literal, not external input
         // Make stub executable.
-        use std::os::unix::fs::PermissionsExt;
         let mut perms = std::fs::metadata(&stub_cb).unwrap().permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&stub_cb, perms).unwrap();
