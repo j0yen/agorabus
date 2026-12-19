@@ -31,7 +31,7 @@ use agorabus::{
     Client, ClientMessage, DaemonConfig, ReconnectConfig,
     default_socket_path, default_uplink_config_path, load_uplink_config,
     DEFAULT_DRAIN_GRACE_MS, DEFAULT_DRAIN_RESUME_HINT_MS, DEFAULT_STATE_FLUSH_MS,
-    doctor::{DoctorFormat, print_report, run_doctor},
+    doctor::{DoctorFormat, print_report, run_doctor_for_socket},
     fleet::collect_fleet_peers_from_bus,
     persist::default_state_path,
     protocol::{FLEET_PEER_TTL_SECS, ServerEvent},
@@ -538,7 +538,7 @@ async fn run(cmd: Command, socket: PathBuf) -> Result<ExitCode> {
             // connection needed for the staleness verdict (it inspects the
             // daemon, doesn't talk to it) — `code` is derived from this
             // alone and is never touched by the uplink query below (AC11).
-            let (mut report, code) = run_doctor(installed_path.as_deref());
+            let (mut report, code) = run_doctor_for_socket(installed_path.as_deref(), &socket);
 
             // Best-effort NATS-uplink status (PRD-agorabus-nats-uplink
             // AC3/AC4): report-only, fail-open — no running daemon or a

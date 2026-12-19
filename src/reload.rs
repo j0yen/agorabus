@@ -269,7 +269,7 @@ pub async fn run_reload(cfg: &ReloadConfig) -> Result<(ReloadVerdict, ExitCode)>
     }
 
     // ── 3. Snapshot peers ─────────────────────────────────────────────────────
-    let peers_before = snapshot_peers(&cfg.socket_path).await.unwrap_or_default();
+    let peers_before = snapshot_peers(&cfg.socket_path, SNAPSHOT_TIMEOUT).await;
 
     // ── Dry-run: plan only, no mutations ─────────────────────────────────────
     if cfg.dry_run {
@@ -373,20 +373,23 @@ pub async fn run_reload(cfg: &ReloadConfig) -> Result<(ReloadVerdict, ExitCode)>
         if Instant::now() >= deadline {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let left = deadline.saturating_duration_since(Instant::now());
+        tokio::time::sleep(left.min(Duration::from_millis(50))).await;
     }
 
     // Poll peers until pre-bounce set re-registered (or timeout).
     let before_set: HashSet<String> = peers_before.iter().cloned().collect();
     let peers_after;
     loop {
-        let current = snapshot_peers(&cfg.socket_path).await.unwrap_or_default();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let current = snapshot_peers(&cfg.socket_path, remaining).await;
         let current_set: HashSet<String> = current.iter().cloned().collect();
         if before_set.is_subset(&current_set) || Instant::now() >= deadline {
             peers_after = current;
             break;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let left = deadline.saturating_duration_since(Instant::now());
+        tokio::time::sleep(left.min(Duration::from_millis(100))).await;
     }
 
     // ── 6. Verdict ────────────────────────────────────────────────────────────
@@ -645,9 +648,21 @@ fn set_executable(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Collect the current set of session IDs from the daemon's peers endpoint.
-/// Returns an empty vec on any error (fail-open).
-async fn snapshot_peers(socket: &Path) -> Result<Vec<String>> {
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Bound the entire connect/announce/peers exchange, preserving fail-open snapshots.
+async fn snapshot_peers(socket: &Path, remaining: Duration) -> Vec<String> {
+    if remaining.is_zero() {
+        return Vec::new();
+    }
+    tokio::time::timeout(remaining.min(SNAPSHOT_TIMEOUT), query_peers(socket))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default()
+}
+
+async fn query_peers(socket: &Path) -> Result<Vec<String>> {
     let Some(mut client) = Client::try_connect(socket).await? else {
         return Ok(vec![]);
     };
@@ -1063,6 +1078,67 @@ fn discover_binary() -> Result<PathBuf> {
 )]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    // ── process_is_agorabus_for ──────────────────────────────────────────────────
+
+    #[test]
+    fn process_is_agorabus_for_rejects_self() {
+        // The test process is not an agorabus daemon.
+        let my_pid = std::process::id();
+        assert!(!process_is_agorabus_for(my_pid, &crate::default_socket_path()));
+    }
+
+    #[test]
+    fn process_is_agorabus_for_rejects_nonexistent_pid() {
+        // PID 0 is never a user process.
+        assert!(!process_is_agorabus_for(0, &crate::default_socket_path()));
+    }
+
+
+    #[tokio::test]
+    async fn snapshot_against_silent_peer_returns_within_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("silent.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let cfg = ReloadConfig {
+            socket_path: socket,
+            require_fresh: false,
+            start_if_absent: true,
+            dry_run: true,
+            drain_timeout_ms: 500,
+            reconnect_timeout_ms: 100,
+            format: ReloadFormat::Json,
+            installed_path: None,
+            build: false,
+            cloudbuild_path: None,
+        };
+        let (result, accepted) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(run_reload(&cfg), listener.accept())
+        })
+        .await
+        .expect("silent daemon stalled peer discovery");
+        accepted.unwrap();
+        let (plan, _) = result.unwrap();
+        assert!(plan.peers_before.is_empty());
+        assert!(plan.new_pid.is_none());
+    }
+
+    #[tokio::test]
+    async fn snapshot_respects_short_and_exhausted_reconnect_budgets() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("silent.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        assert!(snapshot_peers(&socket, Duration::ZERO).await.is_empty());
+        assert!(tokio::time::timeout(Duration::from_millis(30), listener.accept()).await.is_err());
+        let (peers, accepted) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(snapshot_peers(&socket, Duration::from_millis(100)), listener.accept())
+        })
+        .await
+        .expect("short reconnect budget was exceeded");
+        accepted.unwrap();
+        assert!(peers.is_empty());
+    }
 
     #[test]
     fn reload_format_parse_text() {
@@ -1289,18 +1365,12 @@ mod tests {
         // Here we assert that the function returns an error OR a Failed verdict
         // without panicking (the daemon is not running in the test env, so the
         // pre-flight check is the gate).
-        match run_reload(&cfg).await {
-            Ok((verdict, _)) => {
-                // The pre-flight daemon-absent check fired first — acceptable.
-                assert!(
-                    verdict.old_pid.is_none() || verdict.status == ReloadStatus::Failed,
-                    "unexpected non-failed verdict: {:?}",
-                    verdict.status
-                );
-            }
-            Err(_) => {
-                // Error is acceptable here (cloudbuild missing, apply mode).
-            }
+        if let Ok((verdict, _)) = run_reload(&cfg).await {
+            assert!(
+                verdict.old_pid.is_none() || verdict.status == ReloadStatus::Failed,
+                "unexpected non-failed verdict: {:?}",
+                verdict.status
+            );
         }
     }
 
@@ -1323,7 +1393,6 @@ mod tests {
         let stub_cb = tmp.path().join("cloudbuild.sh");
         std::fs::write(&stub_cb, &stub_content).unwrap(); // allowlist: test fixture literal, not external input
         // Make stub executable.
-        use std::os::unix::fs::PermissionsExt;
         let mut perms = std::fs::metadata(&stub_cb).unwrap().permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&stub_cb, perms).unwrap();
@@ -1350,7 +1419,7 @@ mod tests {
             }
         }
 
-        assert!(result.is_ok(), "cloudbuild+install should succeed with stub: {:?}", result);
+        assert!(result.is_ok(), "cloudbuild+install should succeed with stub: {result:?}");
         assert!(install_dest.exists(), "installed binary should exist at dest");
         // AC5: no local cargo build in the flow (trivially true for stub path).
     }
@@ -1371,7 +1440,6 @@ mod tests {
         let stub_cb = tmp.path().join("cloudbuild.sh");
         std::fs::write(&stub_cb, "#!/bin/sh\nexit 0\n").unwrap(); // allowlist: test fixture literal, not external input
         // Make stub executable.
-        use std::os::unix::fs::PermissionsExt;
         let mut perms = std::fs::metadata(&stub_cb).unwrap().permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&stub_cb, perms).unwrap();

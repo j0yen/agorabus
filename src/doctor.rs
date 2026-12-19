@@ -95,11 +95,21 @@ pub struct DoctorReport {
 /// `which agorabus` / the current executable.
 #[must_use]
 pub fn run_doctor(installed_path: Option<&Path>) -> (DoctorReport, ExitCode) {
-    run_doctor_for(installed_path, find_daemon_pid())
+    run_doctor_for_socket(installed_path, &crate::default_socket_path())
+}
+
+/// Inspect only the selected socket's owner. Never guess a PID from the process list.
+#[must_use]
+pub fn run_doctor_for_socket(installed_path: Option<&Path>, socket: &Path) -> (DoctorReport, ExitCode) {
+    let pid = match crate::daemon::owner_lock_holder(socket) {
+        crate::daemon::LockHolder::Pid(pid) => Some(pid),
+        crate::daemon::LockHolder::Free | crate::daemon::LockHolder::Unknown => None,
+    };
+    run_doctor_for(installed_path, pid)
 }
 
 /// [`run_doctor`] for a caller-chosen daemon pid (for example the owner of one
-/// socket's lock) instead of the lowest `agorabus daemon` pid on the host.
+/// socket's lock, already resolved by reload).
 #[must_use]
 pub fn run_doctor_for(installed_path: Option<&Path>, daemon_pid: Option<u32>) -> (DoctorReport, ExitCode) {
     // 1. The daemon pid.
@@ -203,52 +213,6 @@ pub fn print_report(report: &DoctorReport, format: DoctorFormat) {
 
 // ── private helpers ──────────────────────────────────────────────────────────
 
-/// Scan `/proc` for the `agorabus daemon` process.
-///
-/// Returns the first matching pid (smallest, for determinism).
-fn find_daemon_pid() -> Option<u32> {
-    let proc_dir = Path::new("/proc");
-    let Ok(entries) = std::fs::read_dir(proc_dir) else {
-        return None;
-    };
-
-    let mut pids: Vec<u32> = Vec::new();
-    for entry in entries.flatten() {
-        let fname = entry.file_name();
-        let name = fname.to_string_lossy();
-        let Ok(pid) = name.parse::<u32>() else {
-            continue;
-        };
-        if is_agorabus_daemon(pid) {
-            pids.push(pid);
-        }
-    }
-    pids.sort_unstable();
-    pids.into_iter().next()
-}
-
-/// Return true if `/proc/<pid>/cmdline` looks like `agorabus daemon`.
-fn is_agorabus_daemon(pid: u32) -> bool {
-    let path = format!("/proc/{pid}/cmdline");
-    let Ok(raw) = std::fs::read(&path) else {
-        return false;
-    };
-    // cmdline is NUL-separated: argv[0]\0argv[1]\0…
-    let args: Vec<&[u8]> = raw.split(|b| *b == 0).collect();
-    let Some(first) = args.first() else {
-        return false;
-    };
-    let argv0 = String::from_utf8_lossy(first);
-    // Match "agorabus" (any path suffix) with the `daemon` subcommand either
-    // first (`agorabus daemon`) or after global flags, as launch_daemon
-    // starts it (`agorabus --socket <path> daemon`).
-    argv0.ends_with("agorabus")
-        && args
-            .iter()
-            .skip(1)
-            .any(|a| String::from_utf8_lossy(a) == "daemon")
-}
-
 /// Read the raw symlink target of `/proc/<pid>/exe`.
 ///
 /// On Linux, if the binary has been replaced on disk the kernel appends
@@ -325,22 +289,8 @@ fn read_xattr(path: &Path, name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)] // fixture failures should fail the test
     use super::*;
-
-    // ── is_agorabus_daemon ──────────────────────────────────────────────────
-
-    #[test]
-    fn is_agorabus_daemon_rejects_self() {
-        // The test process is not an agorabus daemon.
-        let my_pid = std::process::id();
-        assert!(!is_agorabus_daemon(my_pid));
-    }
-
-    #[test]
-    fn is_agorabus_daemon_rejects_nonexistent_pid() {
-        // PID 0 is never a user process.
-        assert!(!is_agorabus_daemon(0));
-    }
 
     // ── DoctorFormat::parse ─────────────────────────────────────────────────
 
@@ -363,14 +313,8 @@ mod tests {
 
     #[test]
     fn run_doctor_no_daemon_exits_2() {
-        // In unit-test context there is no running `agorabus daemon`.
-        // We can't guarantee that — skip only if one happens to be running.
-        // The test checks the exit-code contract for the no-daemon path.
-        if find_daemon_pid().is_some() {
-            // A live daemon is running; skip to avoid false failures.
-            return;
-        }
-        let (report, code) = run_doctor(None);
+        let tmp = tempfile::tempdir().unwrap();
+        let (report, code) = run_doctor_for_socket(None, &tmp.path().join("absent"));
         assert_eq!(report.verdict, Verdict::Unknown);
         assert!(report.daemon_pid.is_none());
         // ExitCode doesn't impl PartialEq; check via the u8 representation
